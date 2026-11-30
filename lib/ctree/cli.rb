@@ -138,7 +138,6 @@ module Ctree
         "FREE-"). If all are occupied, creates the next sequential one, filling gaps
         (FREE-001 + FREE-003 occupied → creates FREE-002). The prefix is configurable
         via free_branch_prefix in .ctree/config.yml.
-
       HELP
       "env" => <<~HELP,
         Usage:
