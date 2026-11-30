@@ -29,6 +29,38 @@ RSpec.describe Ctree::Free do
       )
       expect(result).to eq("FREE-001")
     end
+
+    it "skips candidates the block rejects" do
+      result = described_class.first_available_branch(%w[FREE-001 FREE-002 FREE-003], Set[]) { |b| b != "FREE-001" }
+      expect(result).to eq("FREE-002")
+    end
+
+    it "does not yield occupied branches to the block" do
+      yielded = []
+      described_class.first_available_branch(%w[FREE-001 FREE-002], Set["FREE-001"]) { |b| yielded << b }
+      expect(yielded).to eq(["FREE-002"])
+    end
+
+    it "returns nil when the block rejects every candidate" do
+      expect(described_class.first_available_branch(%w[FREE-001], Set[]) { false }).to be_nil
+    end
+  end
+
+  describe ".commits_ahead" do
+    it "returns the rev-list count for default branch" do
+      allow(Ctree::Sh).to receive(:capture3)
+        .with("git", "-C", "/src", "rev-list", "--count", "master..FREE-001")
+        .and_return(["3\n", "", fake_status(true)])
+      expect(described_class.commits_ahead("/src", "master", "FREE-001")).to eq(3)
+    end
+
+    it "dies when rev-list fails" do
+      allow(Ctree::Sh).to receive(:capture3)
+        .and_return(["", "bad revision", fake_status(false)])
+      expect { described_class.commits_ahead("/src", "master", "FREE-001") }
+        .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+        .and output(/git rev-list master\.\.FREE-001 failed: bad revision/).to_stderr
+    end
   end
 
   describe ".next_sequential_branch" do
@@ -88,6 +120,12 @@ RSpec.describe Ctree::Free do
       end
     end
 
+    def stub_ahead(branch, count, default: "master")
+      allow(Ctree::Sh).to receive(:capture3)
+        .with("git", "-C", @source.to_s, "rev-list", "--count", "#{default}..#{branch}")
+        .and_return(["#{count}\n", "", fake_status(true)])
+    end
+
     it "exits early when already on a free branch" do
       stub_run
       allow(Ctree::Sh).to receive(:capture3)
@@ -100,6 +138,25 @@ RSpec.describe Ctree::Free do
         .with("git", "-C", @target.to_s, "checkout", anything)
     end
 
+    it "warns when the current free branch has commits the default branch lacks" do
+      stub_run
+      allow(Ctree::Sh).to receive(:capture3)
+        .with("git", "-C", @target.to_s, "rev-parse", "--abbrev-ref", "HEAD")
+        .and_return(["FREE-005", "", fake_status(true)])
+      stub_ahead("FREE-005", 1)
+      expect { described_class.run }
+        .to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+        .and output(/FREE-005 has 1 commit not on master/).to_stderr
+    end
+    it "does not warn when the current free branch is clean" do
+      stub_run
+      allow(Ctree::Sh).to receive(:capture3)
+        .with("git", "-C", @target.to_s, "rev-parse", "--abbrev-ref", "HEAD")
+        .and_return(["FREE-005", "", fake_status(true)])
+      stub_ahead("FREE-005", 0)
+      expect { described_class.run }
+        .to raise_error(SystemExit).and output(/nothing to do/).to_stdout
+    end
     it "proceeds normally when the current branch does not match the free prefix" do
       stub_run(
         branches_output: "  FREE-001\n  FREE-002\n",
@@ -149,14 +206,82 @@ RSpec.describe Ctree::Free do
       )
       described_class.run
       expect(Ctree::Sh).to have_received(:capture3)
-        .with("git", "-C", @target.to_s, "checkout", "-b", "FREE-002")
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-002", "master")
     end
 
     it "creates FREE-001 when no free branches exist at all" do
       stub_run(branches_output: "", porcelain: "")
       described_class.run
       expect(Ctree::Sh).to have_received(:capture3)
-        .with("git", "-C", @target.to_s, "checkout", "-b", "FREE-001")
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-001", "master")
+    end
+
+    it "creates the new placeholder from the default branch, not from HEAD" do
+      stub_run(branches_output: "  FREE-001\n",
+               porcelain: "worktree /src/example\nHEAD abc\nbranch refs/heads/FREE-001\n\n")
+      described_class.run
+      expect(Ctree::Sh).to have_received(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-002", "master")
+      expect(Ctree::Sh).not_to have_received(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "-b", anything)
+    end
+
+    it "uses the detected default branch as the start point" do
+      stub_run(branches_output: "", porcelain: "")
+      allow(Ctree::Git).to receive(:detect_default_branch).and_return("main")
+      described_class.run
+      expect(Ctree::Sh).to have_received(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-001", "main")
+    end
+
+    it "skips a placeholder that has commits ahead of the default branch" do
+      stub_run(branches_output: "  FREE-001\n  FREE-002\n", porcelain: "")
+      stub_ahead("FREE-001", 2)
+      expect { described_class.run }
+        .to output(/skipping FREE-001: 2 commits not on master/).to_stderr
+      expect(Ctree::Sh).to have_received(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "FREE-002")
+    end
+
+    it "uses the singular for one commit" do
+      stub_run(branches_output: "  FREE-001\n  FREE-002\n", porcelain: "")
+      stub_ahead("FREE-001", 1)
+      expect { described_class.run }.to output(/FREE-001: 1 commit not on master/).to_stderr
+    end
+
+    it "creates a new placeholder when every free branch has commits ahead" do
+      stub_run(branches_output: "  FREE-001\n", porcelain: "")
+      stub_ahead("FREE-001", 1)
+      described_class.run
+      expect(Ctree::Sh).to have_received(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-002", "master")
+    end
+
+    it "never reuses the name of a skipped placeholder" do
+      stub_run(branches_output: "  FREE-001\n  FREE-002\n", porcelain: "")
+      stub_ahead("FREE-001", 1)
+      stub_ahead("FREE-002", 1)
+      described_class.run
+      expect(Ctree::Sh).to have_received(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-003", "master")
+    end
+
+    it "does not check occupied placeholders for commits" do
+      stub_run(branches_output: "  FREE-001\n  FREE-002\n",
+               porcelain: "worktree /src/example\nHEAD abc\nbranch refs/heads/FREE-001\n\n")
+      described_class.run
+      expect(Ctree::Sh).not_to have_received(:capture3)
+        .with("git", "-C", @source.to_s, "rev-list", "--count", "master..FREE-001")
+    end
+
+    it "dies when git checkout of the new placeholder fails" do
+      stub_run(branches_output: "", porcelain: "")
+      allow(Ctree::Sh).to receive(:capture3)
+        .with("git", "-C", @target.to_s, "checkout", "--no-track", "-b", "FREE-001", "master")
+        .and_return(["", "local changes would be overwritten", fake_status(false)])
+      expect { described_class.run }
+        .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+        .and output(/git checkout -b FREE-001 failed: local changes would be overwritten/).to_stderr
     end
 
     it "reports the freed branch is already up to date when master is an ancestor" do
