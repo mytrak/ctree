@@ -69,7 +69,7 @@ Most commands run from the source repository.
 a worktree.
 
 ```bash
-ctree create <worktree_name> <branch_name>
+ctree create <worktree_name> [branch_name]
 ctree delete <worktree_name>
 ctree list   [all | free | used]
 ctree rebase

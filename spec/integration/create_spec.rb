@@ -1044,4 +1044,170 @@ RSpec.describe "Ctree::CLI create" do
       end
     end
   end
+
+  describe "optional branch (placeholder selection)" do
+    def docker_and_prompt_stubs
+      allow(Ctree::Prompt).to receive(:for_env_var_change) { |_key, value| value }
+      allow(Ctree::Prompt).to receive(:read_line).and_return("n")
+      stub_clonefile
+      stub_sh(docker_capture3: docker_stubs)
+    end
+
+    it "reuses an available placeholder branch when no branch is given" do
+      system("git", "checkout", "-q", "-b", "FREE-001", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "-b", "FREE-002", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+      other = @parent / "other-wt"
+      system("git", "worktree", "add", "--quiet", other.to_s, "FREE-001",
+             out: File::NULL, err: File::NULL)
+
+      docker_and_prompt_stubs
+
+      expect {
+        Ctree::CLI.run(["create", "wt1"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+        .and output(/using free placeholder branch FREE-002/).to_stdout
+
+      sibling = @work.parent / "wt1"
+      expect(`git -C #{sibling} rev-parse --abbrev-ref HEAD`.strip).to eq("FREE-002")
+      expect((sibling / ".env").read).to include("COMPOSE_PROJECT_NAME=wt1")
+
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", sibling.to_s,
+             out: File::NULL, err: File::NULL)
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", other.to_s,
+             out: File::NULL, err: File::NULL)
+    end
+
+    it "creates the next sequential placeholder, filling gaps" do
+      system("git", "checkout", "-q", "-b", "FREE-001", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "-b", "FREE-003", "master", out: File::NULL, err: File::NULL)
+      # Pollute FREE-003 so the selector skips it and the gap-filling path runs.
+      File.write("pollution.txt", "x\n")
+      system("git", "add", "pollution.txt", out: File::NULL, err: File::NULL)
+      system("git", "commit", "-q", "-m", "pollute", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+      other = @parent / "other-wt"
+      system("git", "worktree", "add", "--quiet", other.to_s, "FREE-001",
+             out: File::NULL, err: File::NULL)
+
+      docker_and_prompt_stubs
+
+      expect {
+        Ctree::CLI.run(["create", "wt1"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+        .and output(/no free placeholder available; creating FREE-002 from master/).to_stdout
+
+      sibling = @work.parent / "wt1"
+      expect(`git -C #{sibling} rev-parse --abbrev-ref HEAD`.strip).to eq("FREE-002")
+
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", sibling.to_s,
+             out: File::NULL, err: File::NULL)
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", other.to_s,
+             out: File::NULL, err: File::NULL)
+    end
+
+    it "skips a polluted placeholder and picks the next clean one" do
+      system("git", "checkout", "-q", "-b", "FREE-001", "master", out: File::NULL, err: File::NULL)
+      File.write("junk.txt", "junk\n")
+      system("git", "add", "junk.txt", out: File::NULL, err: File::NULL)
+      system("git", "commit", "-q", "-m", "pollute", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "-b", "FREE-002", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+
+      docker_and_prompt_stubs
+
+      expect {
+        Ctree::CLI.run(["create", "wt1"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+        .and output(/skipping FREE-001: 1 commit not on master/).to_stderr
+        .and output(/using free placeholder branch FREE-002/).to_stdout
+
+      sibling = @work.parent / "wt1"
+      expect(`git -C #{sibling} rev-parse --abbrev-ref HEAD`.strip).to eq("FREE-002")
+
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", sibling.to_s,
+             out: File::NULL, err: File::NULL)
+    end
+
+    it "creates a new placeholder when all existing ones are occupied" do
+      system("git", "checkout", "-q", "-b", "FREE-001", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+      other = @parent / "other-wt"
+      system("git", "worktree", "add", "--quiet", other.to_s, "FREE-001",
+             out: File::NULL, err: File::NULL)
+
+      docker_and_prompt_stubs
+
+      expect {
+        Ctree::CLI.run(["create", "wt1"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+        .and output(/no free placeholder available; creating FREE-002 from master/).to_stdout
+
+      sibling = @work.parent / "wt1"
+      expect(`git -C #{sibling} rev-parse --abbrev-ref HEAD`.strip).to eq("FREE-002")
+
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", sibling.to_s,
+             out: File::NULL, err: File::NULL)
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", other.to_s,
+             out: File::NULL, err: File::NULL)
+    end
+
+    it "dies when free_branch_prefix is empty and no branch is given" do
+      FileUtils.mkdir_p((@work / ".ctree").to_s)
+      File.write((@work / ".ctree" / "config.yml").to_s, "free_branch_prefix: \"\"\n")
+
+      expect {
+        Ctree::CLI.run(["create", "wt1"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+        .and output(/pass a branch name/).to_stderr
+    end
+
+    it "leaves the placeholder pool untouched when an explicit branch is given" do
+      system("git", "checkout", "-q", "-b", "FREE-001", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+
+      docker_and_prompt_stubs
+
+      expect {
+        Ctree::CLI.run(["create", "wt1", "my-branch"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+
+      sibling = @work.parent / "wt1"
+      expect(`git -C #{sibling} rev-parse --abbrev-ref HEAD`.strip).to eq("my-branch")
+      branches = `git -C #{@work} branch --list`.lines.map(&:strip)
+      expect(branches).to include("FREE-001")
+      expect(branches).not_to include("FREE-002")
+
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", sibling.to_s,
+             out: File::NULL, err: File::NULL)
+    end
+
+    it "silently rebases a stale-behind placeholder without prompting" do
+      untrack_env
+      system("git", "checkout", "-q", "-b", "FREE-001", "master", out: File::NULL, err: File::NULL)
+      system("git", "checkout", "-q", "master", out: File::NULL, err: File::NULL)
+      File.write("newer.rb", "# newer\n")
+      system("git", "add", "newer.rb", out: File::NULL, err: File::NULL)
+      system("git", "commit", "-q", "-m", "advance master", out: File::NULL, err: File::NULL)
+
+      allow(Ctree::Prompt).to receive(:for_env_var_change) { |_key, value| value }
+      allow(Ctree::Prompt).to receive(:read_line).and_return("n")
+      expect(Ctree::Prompt).not_to receive(:read_line).with(/rebase/)
+      stub_clonefile
+      stub_sh(docker_capture3: docker_stubs)
+
+      expect {
+        Ctree::CLI.run(["create", "wt1"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(0) }
+        .and output(/rebased FREE-001 onto master/).to_stdout
+
+      sibling = @work.parent / "wt1"
+      expect(sibling / "newer.rb").to exist
+      expect(`git -C #{sibling} rev-list --count HEAD..master`.strip).to eq("0")
+
+      system("git", "-C", @work.to_s, "worktree", "remove", "--force", sibling.to_s,
+             out: File::NULL, err: File::NULL)
+    end
+  end
 end

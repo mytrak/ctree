@@ -5,7 +5,7 @@ module Ctree
     module_function
 
     COMMANDS = [
-      ["create", "<worktree_name> <branch_name>", "create a sibling worktree on a branch"],
+      ["create", "<worktree_name> [branch_name]", "create a sibling worktree on a branch"],
       ["delete", "<worktree_name>", "remove a worktree and its Docker resources"],
       ["list", "[all | free | used]", "list worktrees for the current source repo"],
       ["rebase", "", "rebase the worktree onto the source repo's master"],
@@ -45,12 +45,14 @@ module Ctree
     HELP = {
       "create" => <<~HELP,
         Usage:
-          ctree create <worktree_name> <branch_name>
+          ctree create <worktree_name> [branch_name]
 
         Creates a sibling worktree at ../<worktree_name> on <branch_name>. The entire
         source directory is cloned using copy-on-write (clonefile on macOS, cp --reflink
         on Linux). Docker volumes are replicated under the new compose project name and
         a tailored .env is written — prompting you to accept or change each value.
+        If `branch_name` is omitted, ctree checks out the first available free
+        placeholder branch or creates the next sequential one.
 
         --config <path> replaces the repo's .ctree/config.yml with a custom config file
         for this worktree. The custom file is merged over the shipped defaults and
@@ -290,20 +292,22 @@ module Ctree
       when "version"
         puts "ctree #{VERSION}"
       when "create"
-        if argv.length == 3
-          config_path = nil
-        elsif (idx = argv.index { |a| a.start_with?("--config=") })
+        config_path = nil
+        if (idx = argv.index { |a| a.start_with?("--config=") })
           config_path = argv[idx].sub("--config=", "")
           argv.delete_at(idx) # Clean up argv
-        elsif argv.length == 5 && argv[3] == "--config"
-          config_path = argv[4]
-        else
-          usage_and_exit
+        elsif (idx = argv.index("--config"))
+          if idx + 1 >= argv.length || argv[idx + 1].start_with?("-")
+            usage_and_exit
+          end
+          config_path = argv[idx + 1]
+          argv.slice!(idx, 2) # Clean up argv
         end
+        usage_and_exit unless argv.length == 2 || argv.length == 3
         name = argv[1]
-        branch_arg = argv[2]
+        branch_arg = argv[2] # nil when omitted
         Log.die invalid_name_message(name) unless name =~ NAME_PATTERN
-        if branch_arg !~ BRANCH_NAME_PATTERN
+        if branch_arg && branch_arg !~ BRANCH_NAME_PATTERN
           Log.die "invalid branch name '#{branch_arg}'; must match #{BRANCH_NAME_PATTERN.inspect}"
         end
         with_logging(log_file, "creating worktree #{name}", "created worktree #{name}") do
