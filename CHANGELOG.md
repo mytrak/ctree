@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-01
+- Made branch argument optional for `ctree create`; when omitted,
+  the worktree is created on a free placeholder branch
+
 ## [0.5.5] - 2026-11-30
 
 - Fixed `ctree free` creating a new placeholder branch from

@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
+require "set"
+
 module Ctree
   module Create
     module_function
 
-    def run(name:, branch:, config_path: nil, force: false)
+    def run(name:, branch: nil, config_path: nil, force: false)
       source_root = Pathname.pwd
       toplevel_out, _, status = Sh.capture3("git", "-C", source_root.to_s, "rev-parse", "--show-toplevel")
       Log.die "not inside a git repository" unless status.success?
@@ -78,6 +80,39 @@ module Ctree
          end
       Log.debug_mode = config[:log_level] == "debug"
       Log.log_prefix = config[:log_prefix]
+
+      # === resolve branch (placeholder when omitted) ===
+      # Mirrors `Ctree::Free` selection: reuse an unoccupied, clean placeholder,
+      # else create the next sequential one from the default branch.
+      branch_auto_picked = false
+      if branch.nil?
+        prefix = config[:free_branch_prefix].to_s
+        if prefix.empty?
+          Log.die "cannot pick a branch automatically with an empty free_branch_prefix; pass a branch name"
+        end
+
+        branches_out, _, b_st = Sh.capture3("git", "-C", source_root.to_s, "branch", "--list", "#{prefix}*")
+        Log.die "git branch --list failed" unless b_st.success?
+        all_free = branches_out.lines.map { |l| l.sub(/\A[*+ ] /, "").strip }.reject(&:empty?).sort
+
+        wt_raw, _, wt_st = Sh.capture3("git", "-C", source_root.to_s, "worktree", "list", "--porcelain")
+        Log.die "git worktree list failed" unless wt_st.success?
+        occupied = List.parse_worktree_porcelain(wt_raw).filter_map { |e| e[:branch] }.to_set
+
+        branch = Free.first_available_branch(all_free, occupied) do |candidate|
+          ahead = Free.commits_ahead(source_root, default_branch, candidate)
+          Free.warn_stale_placeholder(candidate, ahead, default_branch) unless ahead.zero?
+          ahead.zero?
+        end
+
+        if branch
+          Log.info "using free placeholder branch #{branch}"
+        else
+          branch = Free.next_sequential_branch(prefix, all_free)
+          Log.info "no free placeholder available; creating #{branch} from #{default_branch}"
+        end
+        branch_auto_picked = true
+      end
       share_volumes = config[:share_volumes]
       empty_volumes = config[:empty_volumes]
       exclude = config[:exclude]
@@ -641,7 +676,9 @@ module Ctree
         lines << ""
         lines << "=== create summary ==="
         lines << "worktree:  #{target_path}"
-        lines << "branch:    #{branch}#{branch_exists ? " (existing, checked out)" : " (new)"}"
+        branch_note = branch_exists ? " (existing, checked out)" : " (new)"
+        branch_note = branch_exists ? " (placeholder, checked out)" : " (placeholder, new)" if branch_auto_picked
+        lines << "branch:    #{branch}#{branch_note}"
         lines << "#{env_filename}:      #{tgt_env_path}"
         final_env_vars.each { |k, v| lines << "  #{k}=#{v}" }
         lines << "override:  #{override_rel.empty? ? "(none configured)" : override_rel}"
@@ -688,7 +725,8 @@ module Ctree
           Log.warn_ "branch '#{branch}' is #{behind} commit(s) behind #{default_branch}"
           Log.warn_ "its lockfiles may not match the replicated gem/package"
           Log.warn_ "volumes, which can prevent the stack from booting"
-          if Prompt.confirm("rebase '#{branch}' onto #{default_branch} now? [Y/n]:", default: :yes, force: force)
+          rebase_now = branch_auto_picked || Prompt.confirm("rebase '#{branch}' onto #{default_branch} now? [Y/n]:", default: :yes, force: force)
+          if rebase_now
             _, _, rb_st = Spinner.with_spinner("rebasing #{branch} onto #{default_branch}") do
               Sh.capture3("git", "-C", target_path.to_s, "rebase", default_branch)
             end

@@ -45,7 +45,7 @@ RSpec.describe Ctree::CLI do
 
     it "shows a command's required arguments next to its name" do
       _, args, desc = Ctree::CLI::COMMANDS.find { |name, _, _| name == "create" }
-      expect(args).to eq("<worktree_name> <branch_name>")
+      expect(args).to eq("<worktree_name> [branch_name]")
       expect { Ctree::CLI.run(["help"]) }.to output(a_string_including(
         "  #{"create #{args}".ljust(Ctree::CLI::COMMAND_SIGNATURE_WIDTH)}#{desc}"
       )).to_stdout
@@ -127,6 +127,27 @@ RSpec.describe Ctree::CLI do
       )
     end
 
+    it "passes branch: nil when only a worktree name is given" do
+      Ctree::CLI.run(["create", "wt1"])
+      expect(Ctree::Create).to have_received(:run).with(
+        name: "wt1", branch: nil, config_path: nil, force: false
+      )
+    end
+
+    it "accepts --config=<path> without a branch and passes both" do
+      Ctree::CLI.run(["create", "wt1", "--config=/tmp/my_config.yml"])
+      expect(Ctree::Create).to have_received(:run).with(
+        name: "wt1", branch: nil, config_path: "/tmp/my_config.yml", force: false
+      )
+    end
+
+    it "accepts --config <path> without a branch and passes both" do
+      Ctree::CLI.run(["create", "wt1", "--config", "/tmp/my_config.yml"])
+      expect(Ctree::Create).to have_received(:run).with(
+        name: "wt1", branch: nil, config_path: "/tmp/my_config.yml", force: false
+      )
+    end
+
     it "strips --force from argv regardless of position and passes force: true" do
       Ctree::CLI.run(["create", "wt1", "branch1", "--force"])
       expect(Ctree::Create).to have_received(:run).with(
@@ -185,6 +206,26 @@ RSpec.describe Ctree::CLI do
         Ctree::CLI.run(["create", "BAD NAME", "branch1", "--config", "/tmp/x.yml"])
       }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
         .and output(/invalid name 'BAD NAME'/).to_stderr
+    end
+  end
+
+  describe "ctree create branch argument" do
+    before do
+      allow(Ctree::Create).to receive(:run)
+    end
+
+    it "rejects an invalid branch name only when a branch is given" do
+      expect {
+        Ctree::CLI.run(["create", "wt1", "bad name"])
+      }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+        .and output(/invalid branch name 'bad name'/).to_stderr
+    end
+
+    it "does not hit branch validation when no branch is given" do
+      Ctree::CLI.run(["create", "wt1"])
+      expect(Ctree::Create).to have_received(:run).with(
+        name: "wt1", branch: nil, config_path: nil, force: false
+      )
     end
   end
 
